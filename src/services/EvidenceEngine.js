@@ -316,6 +316,11 @@ class EvidenceEngineService {
         accuracy: Location.Accuracy.High,
       }).catch(async () => await Location.getLastKnownPositionAsync().catch(() => null));
 
+      if (!loc?.coords) {
+  console.warn('[Location] GPS unavailable');
+  return;
+}
+
       if (loc?.coords) {
         latitude = loc.coords.latitude;
         longitude = loc.coords.longitude;
@@ -444,6 +449,9 @@ class EvidenceEngineService {
     if (this.photoTimerId) clearInterval(this.photoTimerId);
     if (this.audioTimerId) clearInterval(this.audioTimerId);
     if (this.telemetryTimerId) clearInterval(this.telemetryTimerId);
+    this.photoTimerId = null;
+    this.audioTimerId = null;
+    this.telemetryTimerId = null;
 
     if (this.incidentUnsub) {
       this.incidentUnsub();

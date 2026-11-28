@@ -1,5 +1,5 @@
 // src/screens/HomeScreen.js
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { View, Text, StyleSheet, ScrollView, TouchableOpacity, Vibration } from 'react-native';
 import { evidenceEngine } from '../services/EvidenceEngine';
 import { useTheme } from '../context/ThemeContext';
@@ -7,6 +7,7 @@ import SafeRouteModal from '../components/SafeRouteModal';
 
 export default function HomeScreen({ navigation }) {
   const { theme } = useTheme();
+  const startingIncident = useRef(false);
 const [safeRouteVisible, setSafeRouteVisible] = useState(false);
   const [engineState, setEngineState] = useState({
     isActive: false,
@@ -23,14 +24,24 @@ const [safeRouteVisible, setSafeRouteVisible] = useState(false);
   }, []);
 
   const handleSosPress = async () => {
+  if (startingIncident.current) return;
+
+  startingIncident.current = true;
+
+  try {
     Vibration.vibrate([0, 500, 200, 500]);
-    if (!engineState.isActive) {
+
+    if (!evidenceEngine.isActive) {
       await evidenceEngine.startIncident();
-      navigation.navigate('ActiveIncident');
-    } else {
-      navigation.navigate('ActiveIncident');
     }
-  };
+
+    navigation.navigate('ActiveIncident');
+  } catch (error) {
+    console.warn('[SOS] Incident start failed:', error);
+  } finally {
+    startingIncident.current = false;
+  }
+};
 
   return (
     <ScrollView style={[styles.container, { backgroundColor: theme.background }]} contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 40, paddingBottom: 30 }}>
