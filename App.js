@@ -14,6 +14,7 @@ import EvidenceDetailScreen from './src/screens/EvidenceDetailScreen';
 import SettingsScreen from './src/screens/SettingsScreen';
 import { ThemeProvider, useTheme } from './src/context/ThemeContext';
 import HiddenCapture from './src/components/HiddenCapture';
+import WatermarkRenderer from './src/components/WatermarkRenderer';
 
 const Stack = createNativeStackNavigator();
 const Tab = createBottomTabNavigator();
@@ -74,6 +75,7 @@ export default function App() {
         </Stack.Navigator>
       </NavigationContainer>
       <HiddenCapture />
+      <WatermarkRenderer />
       </View>
     </ThemeProvider>
   );

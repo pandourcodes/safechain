@@ -6,7 +6,7 @@ import * as Crypto from 'expo-crypto';
 import * as ExpoAudio from 'expo-audio';
 import { doc, setDoc, updateDoc, onSnapshot } from 'firebase/firestore';
 import { db } from './firebaseConfig';
-import { uriToBase64, compressPhotoToBase64 } from './fileHelpers';
+import { uriToBase64, resizePhoto, fileSize, deleteFileQuietly } from './fileHelpers';
 import { EmailDispatcher } from './EmailDispatcher';
 
 const DASHBOARD_URL = 'https://safechain-portal.vercel.app';
@@ -46,6 +46,9 @@ class EvidenceEngineService {
     this.incidentUnsub = null;
 
     this.camera = null; // { getRef, isReady, reset } provided by <HiddenCapture />
+    this.watermarker = null; // (uri, width, height, text) => Promise<uri|null>, from <WatermarkRenderer />
+    this.publicIp = null;
+    this.ipFetchedAt = 0;
     this.photoFailures = 0;
     this.isPhotoBusy = false;
     this.photoBusySid = -1;
@@ -62,6 +65,10 @@ class EvidenceEngineService {
   // ---- bindings (called by <HiddenCapture />) ----
   bindCamera(cam) {
     this.camera = cam;
+  }
+
+  bindWatermarker(fn) {
+    this.watermarker = fn;
   }
 
   bindAudioExecutor(executor, canceler) {
@@ -294,6 +301,75 @@ class EvidenceEngineService {
     }
   }
 
+  // Public IP of this device (cached for 60 s). Never throws; falls back to the
+  // last known IP, or null if it has never been fetched.
+  async _getPublicIp() {
+    const now = Date.now();
+    if (this.publicIp && now - this.ipFetchedAt < 60000) return this.publicIp;
+    try {
+      const res = await withTimeout(fetch('https://api.ipify.org?format=json'), 4000, 'ip lookup');
+      const data = await res.json();
+      if (data?.ip) {
+        this.publicIp = data.ip;
+        this.ipFetchedAt = now;
+      }
+    } catch {
+      // offline or blocked: keep the last known IP
+    }
+    return this.publicIp;
+  }
+
+  // Resize the photo, tile the IP over it, and delete the raw un-stamped file.
+  // If stamping fails the photo is still kept (evidence matters more), but it
+  // is flagged watermarked:false.
+  async _stampPhoto(photo, ip) {
+    const resized = await resizePhoto(photo.uri, 640);
+    if (!resized) {
+      return {
+        uri: photo.uri,
+        base64: await uriToBase64(photo.uri),
+        stamped: false,
+        width: photo.width,
+        height: photo.height,
+      };
+    }
+
+    let finalUri = resized.uri;
+    let stamped = false;
+
+    if (typeof this.watermarker === 'function') {
+      const text = `IP ${ip || 'unavailable'}`;
+      for (let attempt = 0; attempt < 2 && !stamped; attempt += 1) {
+        try {
+          const out = await this.watermarker(resized.uri, resized.width, resized.height, text);
+          if (out) {
+            const [outSize, baseSize] = await Promise.all([fileSize(out), fileSize(resized.uri)]);
+            // A near-empty file means the capture came out blank: never keep that.
+            if (outSize > 0 && baseSize > 0 && outSize >= baseSize * 0.3) {
+              finalUri = out;
+              stamped = true;
+            } else {
+              await deleteFileQuietly(out);
+            }
+          }
+        } catch (err) {
+          console.warn('[Photo] Watermark attempt failed:', err?.message || err);
+        }
+      }
+    }
+
+    if (finalUri !== resized.uri) await deleteFileQuietly(resized.uri);
+    await deleteFileQuietly(photo.uri);
+
+    return {
+      uri: finalUri,
+      base64: await uriToBase64(finalUri),
+      stamped,
+      width: resized.width,
+      height: resized.height,
+    };
+  }
+
   async captureSilentPhoto(isManual = false) {
     if (!this.isActive) return;
     const sid = this.sessionId;
@@ -303,19 +379,27 @@ class EvidenceEngineService {
 
     try {
       const incidentId = this.currentIncident?.id;
+      const ipPromise = this._getPublicIp(); // runs while the camera works
       const photo = await this._takePicture();
       if (!photo?.uri) throw new Error('no photo uri returned');
       this.photoFailures = 0;
 
-      let imageBase64 = await compressPhotoToBase64(photo.uri);
+      const ip = await ipPromise;
+      const stamped = await this._stampPhoto(photo, ip);
+
+      let imageBase64 = stamped.base64;
       if (imageBase64 && imageBase64.length > 800000) imageBase64 = null;
 
-      const digest = await this.generateSha256(imageBase64 || photo.uri);
+      // The hash covers the FINAL (watermarked) image, so the chain proves
+      // exactly what was uploaded.
+      const digest = await this.generateSha256(imageBase64 || stamped.uri);
       const item = await this._commit(sid, 'photo', digest, {
         title: isManual ? 'Manual Photo Evidence' : 'Discreet Photo (8s)',
-        imageUri: photo.uri,
+        imageUri: stamped.uri,
         imageBase64: imageBase64 || null,
-        resolution: `${photo.width || 480} × ${photo.height || 640}`,
+        resolution: `${stamped.width || 480} × ${stamped.height || 640}`,
+        watermarkIp: ip || null,
+        watermarked: stamped.stamped,
       });
       if (item) await this.syncEvidenceToFirestore(item, incidentId);
     } catch (err) {

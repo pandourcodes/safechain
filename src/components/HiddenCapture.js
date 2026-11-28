@@ -11,6 +11,7 @@ import {
   requestRecordingPermissionsAsync,
   setAudioModeAsync,
 } from 'expo-audio';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { evidenceEngine } from '../services/EvidenceEngine';
 
 export default function HiddenCapture() {
@@ -33,6 +34,19 @@ export default function HiddenCapture() {
 
   useEffect(() => {
     if (!active) readyRef.current = false;
+  }, [active]);
+
+  // Keep the real screen on during an incident. If the phone locks, Android
+  // and iOS stop camera access and capture would silently stop.
+  useEffect(() => {
+    if (active) {
+      activateKeepAwakeAsync('safechain-incident').catch(() => {});
+    } else {
+      try { deactivateKeepAwake('safechain-incident'); } catch {}
+    }
+    return () => {
+      try { deactivateKeepAwake('safechain-incident'); } catch {}
+    };
   }, [active]);
 
   // Ask for permissions once at app start

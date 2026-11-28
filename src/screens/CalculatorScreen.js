@@ -98,6 +98,7 @@ export default function CalculatorScreen({ navigation }) {
     <View style={styles.container}>
       <View style={styles.displayArea}>
         <Text style={styles.displayText} numberOfLines={1}>{display}</Text>
+        
       </View>
 
       <View style={styles.pad}>
