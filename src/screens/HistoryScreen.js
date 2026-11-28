@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity, Image } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, TouchableOpacity, Image, Alert } from 'react-native';
 import { COLORS } from '../constants';
 import { evidenceEngine } from '../services/EvidenceEngine';
 
@@ -47,13 +47,42 @@ export default function HistoryScreen({ navigation }) {
     });
   });
 
+  const confirmDelete = (item) => {
+    Alert.alert(
+      'Delete this incident?',
+      `${item.id} will be removed from this device's history. Evidence already sent to your trusted contacts is not deleted.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Delete', style: 'destructive', onPress: () => evidenceEngine.deleteIncident(item.id) },
+      ]
+    );
+  };
+
+  const confirmClearAll = () => {
+    Alert.alert(
+      'Clear all history?',
+      'All completed incidents will be removed from this device. Evidence already sent to your trusted contacts is not deleted.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Clear all', style: 'destructive', onPress: () => evidenceEngine.clearHistory() },
+      ]
+    );
+  };
+
   const filtered = filter === 'All'
     ? displayList
     : displayList.filter(item => item.status === filter);
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={{ padding: 20 }}>
-      <Text style={styles.pageTitle}>Incident History</Text>
+      <View style={styles.titleRow}>
+        <Text style={styles.pageTitle}>Incident History</Text>
+        {engineState.history.length > 0 && (
+          <TouchableOpacity onPress={confirmClearAll} activeOpacity={0.7}>
+            <Text style={styles.clearAll}>Clear all</Text>
+          </TouchableOpacity>
+        )}
+      </View>
 
       {/* Filter Tabs */}
       <View style={styles.tabRow}>
@@ -108,6 +137,16 @@ export default function HistoryScreen({ navigation }) {
               <Text style={styles.meta}>⏱️ {item.duration}</Text>
             </View>
           </View>
+          {item.status === 'Completed' && (
+            <TouchableOpacity
+              onPress={() => confirmDelete(item)}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              style={styles.deleteBtn}
+              activeOpacity={0.6}
+            >
+              <Text style={{ fontSize: 18 }}>🗑️</Text>
+            </TouchableOpacity>
+          )}
           <Text style={styles.arrow}>›</Text>
         </TouchableOpacity>
       ))}
@@ -117,7 +156,10 @@ export default function HistoryScreen({ navigation }) {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: COLORS.background },
-  pageTitle: { fontSize: 20, fontWeight: '700', color: COLORS.textDark, marginTop: 35, marginBottom: 16 },
+  titleRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end', marginTop: 35, marginBottom: 16 },
+  pageTitle: { fontSize: 20, fontWeight: '700', color: COLORS.textDark },
+  clearAll: { fontSize: 13, fontWeight: '700', color: COLORS.emergency },
+  deleteBtn: { paddingHorizontal: 8, paddingVertical: 4 },
   tabRow: { flexDirection: 'row', marginBottom: 20, gap: 8 },
   tab: { flex: 1, paddingVertical: 8, borderRadius: 20, backgroundColor: COLORS.card, alignItems: 'center', elevation: 1 },
   activeTab: { backgroundColor: COLORS.primary },

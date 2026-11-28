@@ -5,41 +5,71 @@ import * as Device from 'expo-device';
 import * as Crypto from 'expo-crypto';
 import * as ExpoAudio from 'expo-audio';
 import { doc, setDoc, updateDoc, onSnapshot } from 'firebase/firestore';
-import { db, DASHBOARD_BASE_URL } from './firebaseConfig';
+import { db } from './firebaseConfig';
 import { uriToBase64, compressPhotoToBase64 } from './fileHelpers';
 import { EmailDispatcher } from './EmailDispatcher';
 
 const DASHBOARD_URL = 'https://safechain-portal.vercel.app';
+const GENESIS = 'GENESIS_0000000000000000000000000000000000000000000000000000000000000000';
+
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+
+// Rejects if the promise does not settle in `ms`. Prevents a hung camera/mic
+// call from blocking all future captures.
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label || 'operation'} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+const fmtTime = (ts) =>
+  new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const fmtDate = (ts) =>
+  new Date(ts).toLocaleDateString('en-US', { day: '2-digit', month: 'short', year: 'numeric' });
 
 class EvidenceEngineService {
   constructor() {
     this.isActive = false;
+    this.isStarting = false;
+    this.sessionId = 0; // bumps on every start/stop so stale async work can be discarded
     this.currentIncident = null;
     this.incidentHistory = [];
     this.evidenceList = [];
-    this.lastHash = 'GENESIS_0000000000000000000000000000000000000000000000000000000000000000';
+    this.evidenceIncidentId = null; // which incident evidenceList belongs to
+    this.lastHash = GENESIS;
     this.listeners = [];
 
     this.photoTimerId = null;
-    this.audioTimerId = null;
     this.telemetryTimerId = null;
     this.incidentUnsub = null;
 
-    this.cameraRef = null;
+    this.camera = null; // { getRef, isReady, reset } provided by <HiddenCapture />
+    this.photoFailures = 0;
     this.isPhotoBusy = false;
+    this.photoBusySid = -1;
+
     this.isAudioBusy = false;
+    this.audioBusySid = -1;
     this.audioExecutor = null;
+    this.audioCanceler = null;
     this.activePlayer = null;
+
+    this._chain = Promise.resolve(); // serialises hash-chain writes
   }
 
-  bindCamera(ref) {
-    this.cameraRef = ref;
+  // ---- bindings (called by <HiddenCapture />) ----
+  bindCamera(cam) {
+    this.camera = cam;
   }
 
-  bindAudioExecutor(executor) {
+  bindAudioExecutor(executor, canceler) {
     this.audioExecutor = executor;
+    this.audioCanceler = canceler || null;
   }
 
+  // ---- subscription ----
   subscribe(callback) {
     if (typeof callback !== 'function') return () => {};
     this.listeners.push(callback);
@@ -50,12 +80,12 @@ class EvidenceEngineService {
       history: this.incidentHistory,
     });
     return () => {
-      this.listeners = this.listeners.filter(cb => cb !== callback);
+      this.listeners = this.listeners.filter((cb) => cb !== callback);
     };
   }
 
   notify() {
-    this.listeners.forEach(cb => {
+    this.listeners.forEach((cb) => {
       if (typeof cb === 'function') {
         cb({
           isActive: this.isActive,
@@ -69,19 +99,49 @@ class EvidenceEngineService {
 
   async generateSha256(dataString) {
     try {
-      return await Crypto.digestStringAsync(
-        Crypto.CryptoDigestAlgorithm.SHA256,
-        String(dataString)
-      );
+      return await Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, String(dataString));
     } catch {
       return 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
     }
   }
 
-  async syncEvidenceToFirestore(item) {
-    if (!this.currentIncident) return;
+  // Adds one item to the hash chain. Runs one at a time so two captures can
+  // never read the same prevHash (that would fork the chain).
+  _commit(sid, type, contentDigest, fields) {
+    const run = this._chain.then(async () => {
+      if (sid !== this.sessionId || !this.isActive) return null;
+
+      const prevHash = this.lastHash;
+      const timestamp = Date.now();
+      const id = `EVID-${timestamp}-${Math.floor(10 + Math.random() * 90)}`;
+      const hash = await this.generateSha256(`${type}|${id}|${timestamp}|${contentDigest}|PREV:${prevHash}`);
+
+      if (sid !== this.sessionId || !this.isActive) return null;
+
+      const item = {
+        id,
+        type,
+        time: fmtTime(timestamp),
+        date: fmtDate(timestamp),
+        timestamp,
+        ...fields,
+        hash,
+        prevHash,
+        status: 'Verified (Not Tampered)',
+      };
+
+      this.lastHash = hash;
+      this.evidenceList.unshift(item);
+      this.notify();
+      return item;
+    });
+    this._chain = run.catch(() => {});
+    return run;
+  }
+
+  async syncEvidenceToFirestore(item, incidentId) {
+    if (!incidentId || !item) return;
     try {
-      // Guard against payloads larger than 900KB
       const copy = { ...item };
       if (copy.imageBase64 && copy.imageBase64.length > 900000) {
         console.warn('[EvidenceEngine] Image too large for Firestore document. Discarding raw data.');
@@ -91,10 +151,8 @@ class EvidenceEngineService {
         console.warn('[EvidenceEngine] Audio buffer too large. Discarding raw data.');
         copy.audioBase64 = null;
       }
-
       const cleanItem = JSON.parse(JSON.stringify(copy));
-      const evidDocRef = doc(db, 'incidents', this.currentIncident.id, 'evidence', item.id);
-      await setDoc(evidDocRef, cleanItem);
+      await setDoc(doc(db, 'incidents', incidentId, 'evidence', item.id), cleanItem);
     } catch (e) {
       console.warn('[EvidenceEngine] Firestore sync warning:', e);
     }
@@ -119,7 +177,8 @@ class EvidenceEngineService {
   }
 
   async startIncident() {
-    if (this.isActive) return;
+    if (this.isActive || this.isStarting) return;
+    this.isStarting = true;
 
     try {
       await this.ensurePermissions();
@@ -127,19 +186,25 @@ class EvidenceEngineService {
       console.warn('[Permissions] check error:', e);
     }
 
+    // Make sure nothing from a previous incident is still running.
+    this._clearTimers();
+
+    this.isStarting = false;
     this.isActive = true;
-    this.isPhotoBusy = false;
-    this.isAudioBusy = false;
+    const sid = ++this.sessionId;
+    this.photoFailures = 0;
     this.evidenceList = [];
-    this.lastHash = 'GENESIS_0000000000000000000000000000000000000000000000000000000000000000';
+    this.lastHash = GENESIS;
+    this._chain = Promise.resolve();
 
     const now = new Date();
     const incidentId = `INC-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(Math.floor(100 + Math.random() * 900))}`;
 
+    this.evidenceIncidentId = incidentId;
     this.currentIncident = {
       id: incidentId,
-      startTime: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-      startDate: now.toLocaleDateString('en-US', { day: '2-digit', month: 'short', year: 'numeric' }),
+      startTime: fmtTime(now.getTime()),
+      startDate: fmtDate(now.getTime()),
       startTimestamp: Date.now(),
       status: 'Active',
       deviceModel: Device.modelName || 'Android Device',
@@ -150,176 +215,171 @@ class EvidenceEngineService {
 
     this.notify();
 
-    // 1. Initial Firestore Document
+    // 1. Root Firestore document
     setDoc(doc(db, 'incidents', incidentId), {
       ...this.currentIncident,
       liveLocation: null,
-    }).catch(e => console.warn('[Firestore] Root document error:', e));
+    }).catch((e) => console.warn('[Firestore] Root document error:', e));
 
-    // 1b. Listen for a trusted contact acknowledging the dashboard
-    if (this.incidentUnsub) {
-      this.incidentUnsub();
-    }
+    // 1b. Listen for a trusted contact acknowledging on the dashboard
+    if (this.incidentUnsub) this.incidentUnsub();
     this.incidentUnsub = onSnapshot(doc(db, 'incidents', incidentId), (docSnap) => {
       if (!docSnap.exists()) return;
       const data = docSnap.data();
-      if (data.acknowledged && this.currentIncident && !this.currentIncident.acknowledged) {
+      if (sid === this.sessionId && data.acknowledged && this.currentIncident && !this.currentIncident.acknowledged) {
         this.currentIncident.acknowledged = true;
         this.currentIncident.acknowledgedAt = data.acknowledgedAt || Date.now();
         this.notify();
       }
     });
 
-    // 2. Covert Emergency Email Dispatch (Silent Background Trigger)
+    // 2. Covert email dispatch
     EmailDispatcher.sendEmergencyAlerts(incidentId, DASHBOARD_URL);
 
-    // 3. Initial Captures
-    this.collectLocation().catch(e => console.warn('[Location] Init warning:', e));
-    this.collectDeviceInfo().catch(e => console.warn('[Device] Init warning:', e));
-    this.captureSilentPhoto().catch(e => console.warn('[Photo] Init warning:', e));
-    this.recordAudioSafely(10000).catch(e => console.warn('[Audio] Init warning:', e));
+    // 3. Initial captures
+    this.collectLocation(false, sid).catch((e) => console.warn('[Location] Init warning:', e));
+    this.collectDeviceInfo(false, sid).catch((e) => console.warn('[Device] Init warning:', e));
+    this.captureSilentPhoto(false).catch((e) => console.warn('[Photo] Init warning:', e));
 
-    // 4. Repeated Photos every 8s
-    if (this.photoTimerId) clearInterval(this.photoTimerId);
+    // 4. Photos every 8 s
     this.photoTimerId = setInterval(() => {
-      if (!this.isActive) return;
-      this.captureSilentPhoto().catch(e => console.warn('[Photo] Interval warning:', e));
+      if (!this.isActive || sid !== this.sessionId) return;
+      this.captureSilentPhoto(false).catch((e) => console.warn('[Photo] Interval warning:', e));
     }, 8000);
 
-    // 5. Repeated Audio every 10.5s
-    if (this.audioTimerId) clearInterval(this.audioTimerId);
-    this.audioTimerId = setInterval(() => {
-      if (!this.isActive) return;
-      this.recordAudioSafely(10000).catch(e => console.warn('[Audio] Interval warning:', e));
-    }, 10500);
+    // 5. Audio as a back-to-back loop (a fixed interval skipped every other clip)
+    this._audioLoop(sid);
 
-    // 6. Periodic GPS and Device updates every 25s
-    if (this.telemetryTimerId) clearInterval(this.telemetryTimerId);
+    // 6. GPS + device every 25 s
     this.telemetryTimerId = setInterval(() => {
-      if (!this.isActive) return;
-      this.collectLocation(true).catch(e => console.warn('[Location] Interval warning:', e));
-      this.collectDeviceInfo(true).catch(e => console.warn('[Device] Interval warning:', e));
+      if (!this.isActive || sid !== this.sessionId) return;
+      this.collectLocation(true, sid).catch((e) => console.warn('[Location] Interval warning:', e));
+      this.collectDeviceInfo(true, sid).catch((e) => console.warn('[Device] Interval warning:', e));
     }, 25000);
   }
 
+  _clearTimers() {
+    if (this.photoTimerId) clearInterval(this.photoTimerId);
+    if (this.telemetryTimerId) clearInterval(this.telemetryTimerId);
+    this.photoTimerId = null;
+    this.telemetryTimerId = null;
+  }
+
+  // ---- photo ----
+  async _takePicture() {
+    const cam = this.camera;
+    if (!cam) throw new Error('camera not bound');
+
+    // The camera only mounts while an incident is active, so wait for it.
+    const start = Date.now();
+    while (!cam.isReady() && Date.now() - start < 8000) {
+      await sleep(250);
+    }
+    const ref = cam.getRef();
+    if (!ref || !cam.isReady()) throw new Error('camera not ready');
+
+    return await withTimeout(
+      ref.takePictureAsync({ quality: 0.1, shutterSound: false, skipProcessing: false }),
+      8000,
+      'takePictureAsync'
+    );
+  }
+
+  _onPhotoFailure() {
+    this.photoFailures += 1;
+    // Two failures in a row: tear down and remount the camera view.
+    if (this.photoFailures >= 2) {
+      this.photoFailures = 0;
+      try { this.camera?.reset(); } catch {}
+    }
+  }
+
   async captureSilentPhoto(isManual = false) {
-    if (this.isPhotoBusy) return;
+    if (!this.isActive) return;
+    const sid = this.sessionId;
+    if (this.isPhotoBusy && this.photoBusySid === sid) return;
     this.isPhotoBusy = true;
+    this.photoBusySid = sid;
 
     try {
-      let imageUri = null;
-      let res = '480 × 640';
+      const incidentId = this.currentIncident?.id;
+      const photo = await this._takePicture();
+      if (!photo?.uri) throw new Error('no photo uri returned');
+      this.photoFailures = 0;
 
-      if (this.cameraRef && typeof this.cameraRef.takePictureAsync === 'function') {
-        const photo = await this.cameraRef.takePictureAsync({
-          quality: 0.1,
-          shutterSound: false,
-          skipProcessing: false,
-        }).catch(() => null);
+      let imageBase64 = await compressPhotoToBase64(photo.uri);
+      if (imageBase64 && imageBase64.length > 800000) imageBase64 = null;
 
-        if (photo?.uri) {
-          imageUri = photo.uri;
-          res = `${photo.width || 480} × ${photo.height || 640}`;
-        }
-      }
-
-      if (!imageUri) {
-        this.isPhotoBusy = false;
-        return;
-      }
-
-      const payload = `PHOTO_${imageUri}_${Date.now()}_PREV:${this.lastHash}`;
-      const hash = await this.generateSha256(payload);
-
-      let imageBase64 = await compressPhotoToBase64(imageUri);
-
-      if (imageBase64 && imageBase64.length > 800000) {
-        imageBase64 = null;
-      }
-
-      const item = {
-        id: `EVID-${Date.now()}-${Math.floor(10 + Math.random() * 90)}`,
-        type: 'photo',
+      const digest = await this.generateSha256(imageBase64 || photo.uri);
+      const item = await this._commit(sid, 'photo', digest, {
         title: isManual ? 'Manual Photo Evidence' : 'Discreet Photo (8s)',
-        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-        date: new Date().toLocaleDateString('en-US', { day: '2-digit', month: 'short', year: 'numeric' }),
-        timestamp: Date.now(),
-        imageUri: imageUri,
+        imageUri: photo.uri,
         imageBase64: imageBase64 || null,
-        resolution: res,
-        hash: hash,
-        prevHash: this.lastHash,
-        status: 'Verified (Not Tampered)',
-      };
-
-      this.lastHash = hash;
-      this.evidenceList.unshift(item);
-      this.notify();
-      await this.syncEvidenceToFirestore(item);
+        resolution: `${photo.width || 480} × ${photo.height || 640}`,
+      });
+      if (item) await this.syncEvidenceToFirestore(item, incidentId);
     } catch (err) {
-      console.warn('[Photo] Processing warning:', err);
+      console.warn('[Photo] Capture warning:', err?.message || err);
+      this._onPhotoFailure();
     } finally {
-      this.isPhotoBusy = false;
+      if (this.photoBusySid === sid) this.isPhotoBusy = false;
+    }
+  }
+
+  // ---- audio ----
+  async _audioLoop(sid) {
+    while (this.isActive && sid === this.sessionId) {
+      const ok = await this.recordAudioSafely(10000);
+      if (!this.isActive || sid !== this.sessionId) break;
+      await sleep(ok ? 200 : 2000);
     }
   }
 
   async recordAudioSafely(durationMs = 10000) {
-    if (this.isAudioBusy) return;
+    if (!this.isActive) return false;
+    const sid = this.sessionId;
+    if (this.isAudioBusy && this.audioBusySid === sid) return false;
     this.isAudioBusy = true;
+    this.audioBusySid = sid;
 
     try {
-      let audioUri = null;
-      if (typeof this.audioExecutor === 'function') {
-        audioUri = await this.audioExecutor(durationMs);
-      }
+      if (typeof this.audioExecutor !== 'function') return false;
+      const incidentId = this.currentIncident?.id;
 
-      if (audioUri) {
-        const payload = `AUDIO_${audioUri}_${Date.now()}_PREV:${this.lastHash}`;
-        const hash = await this.generateSha256(payload);
-        const audioBase64 = await uriToBase64(audioUri);
+      const audioUri = await withTimeout(this.audioExecutor(durationMs), durationMs + 10000, 'audio recording');
+      if (!audioUri || sid !== this.sessionId || !this.isActive) return false;
 
-        const item = {
-          id: `EVID-${Date.now()}-${Math.floor(10 + Math.random() * 90)}`,
-          type: 'audio',
-          title: 'Live Audio Recording (10s)',
-          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-          date: new Date().toLocaleDateString('en-US', { day: '2-digit', month: 'short', year: 'numeric' }),
-          timestamp: Date.now(),
-          audioUri: audioUri,
-          audioBase64: audioBase64 || null,
-          duration: '0:10',
-          hash: hash,
-          prevHash: this.lastHash,
-          status: 'Verified (Not Tampered)',
-        };
-
-        this.lastHash = hash;
-        this.evidenceList.unshift(item);
-        this.notify();
-        this.syncEvidenceToFirestore(item);
-      }
+      const audioBase64 = await uriToBase64(audioUri);
+      const digest = await this.generateSha256(audioBase64 || audioUri);
+      const item = await this._commit(sid, 'audio', digest, {
+        title: 'Live Audio Recording (10s)',
+        audioUri,
+        audioBase64: audioBase64 || null,
+        duration: '0:10',
+      });
+      if (item) this.syncEvidenceToFirestore(item, incidentId);
+      return !!item;
     } catch (e) {
-      console.warn('[Audio] Capture warning:', e);
+      console.warn('[Audio] Capture warning:', e?.message || e);
+      return false;
     } finally {
-      this.isAudioBusy = false;
+      if (this.audioBusySid === sid) this.isAudioBusy = false;
     }
   }
 
-  async collectLocation(isPeriodic = false) {
+  // ---- location / device ----
+  async collectLocation(isPeriodic = false, sidArg) {
+    const sid = sidArg ?? this.sessionId;
     try {
       let latitude = 28.6139;
       let longitude = 77.2090;
       let accuracy = '10 m';
       let address = 'Live Coordinate Recorded';
+      const incidentId = this.currentIncident?.id;
 
       const loc = await Location.getCurrentPositionAsync({
         accuracy: Location.Accuracy.High,
       }).catch(async () => await Location.getLastKnownPositionAsync().catch(() => null));
-
-      if (!loc?.coords) {
-  console.warn('[Location] GPS unavailable');
-  return;
-}
 
       if (loc?.coords) {
         latitude = loc.coords.latitude;
@@ -332,73 +392,50 @@ class EvidenceEngineService {
         }
       }
 
-      const payload = `LOCATION_${latitude}_${longitude}_${Date.now()}_PREV:${this.lastHash}`;
-      const hash = await this.generateSha256(payload);
-
-      const item = {
-        id: `EVID-${Date.now()}-${Math.floor(10 + Math.random() * 90)}`,
-        type: 'location',
+      const digest = await this.generateSha256(`${latitude}_${longitude}`);
+      const item = await this._commit(sid, 'location', digest, {
         title: isPeriodic ? 'Location Update (25s Trail)' : 'Incident Origin Location',
-        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-        date: new Date().toLocaleDateString('en-US', { day: '2-digit', month: 'short', year: 'numeric' }),
-        timestamp: Date.now(),
-        address: address,
+        address,
         lat: latitude.toFixed(4),
         lng: longitude.toFixed(4),
-        accuracy: accuracy,
-        hash: hash,
-        prevHash: this.lastHash,
-        status: 'Verified (Not Tampered)',
-      };
+        accuracy,
+      });
 
-      this.lastHash = hash;
-      this.evidenceList.unshift(item);
-      this.notify();
-      this.syncEvidenceToFirestore(item);
-
-      if (this.currentIncident) {
-        updateDoc(doc(db, 'incidents', this.currentIncident.id), {
-          liveLocation: { latitude, longitude, address, updatedAt: Date.now() },
-        }).catch(() => {});
+      if (item) {
+        this.syncEvidenceToFirestore(item, incidentId);
+        if (incidentId) {
+          updateDoc(doc(db, 'incidents', incidentId), {
+            liveLocation: { latitude, longitude, address, updatedAt: Date.now() },
+          }).catch(() => {});
+        }
       }
     } catch (e) {
       console.warn('[Location] Telemetry warning:', e);
     }
   }
 
-  async collectDeviceInfo(isPeriodic = false) {
+  async collectDeviceInfo(isPeriodic = false, sidArg) {
+    const sid = sidArg ?? this.sessionId;
     try {
+      const incidentId = this.currentIncident?.id;
       const batteryLevel = await Battery.getBatteryLevelAsync().catch(() => 0.85);
       const batteryPercent = `${Math.round((batteryLevel || 0.85) * 100)}%`;
 
-      const payload = `DEVICE_${Device.modelName}_${batteryPercent}_${Date.now()}_PREV:${this.lastHash}`;
-      const hash = await this.generateSha256(payload);
-
-      const item = {
-        id: `EVID-${Date.now()}-${Math.floor(10 + Math.random() * 90)}`,
-        type: 'device',
+      const digest = await this.generateSha256(`${Device.modelName}_${batteryPercent}`);
+      const item = await this._commit(sid, 'device', digest, {
         title: isPeriodic ? 'Device & Battery Update (25s)' : 'Device Baseline Telemetry',
-        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-        date: new Date().toLocaleDateString('en-US', { day: '2-digit', month: 'short', year: 'numeric' }),
-        timestamp: Date.now(),
         device: Device.modelName || 'Android Device',
         battery: batteryPercent,
         network: '5G / Wi-Fi Active',
         os: `${Device.osName || 'Android'} ${Device.osVersion || '14'}`,
-        hash: hash,
-        prevHash: this.lastHash,
-        status: 'Verified (Not Tampered)',
-      };
-
-      this.lastHash = hash;
-      this.evidenceList.unshift(item);
-      this.notify();
-      this.syncEvidenceToFirestore(item);
+      });
+      if (item) this.syncEvidenceToFirestore(item, incidentId);
     } catch (e) {
       console.warn('[Device] Telemetry warning:', e);
     }
   }
 
+  // ---- playback ----
   async playAudio(audioUri, onComplete) {
     try {
       if (this.activePlayer) {
@@ -439,19 +476,41 @@ class EvidenceEngineService {
     }
   }
 
+  // ---- history management (local only) ----
+  // Removes one finished incident from this device's history. The copy already
+  // uploaded to Firestore (and seen by trusted contacts) is NOT touched.
+  deleteIncident(incidentId) {
+    if (this.isActive && this.currentIncident?.id === incidentId) return false;
+    const before = this.incidentHistory.length;
+    this.incidentHistory = this.incidentHistory.filter((i) => i.id !== incidentId);
+    if (!this.isActive && this.evidenceIncidentId === incidentId) {
+      this.evidenceList = [];
+      this.evidenceIncidentId = null;
+    }
+    this.notify();
+    return this.incidentHistory.length !== before;
+  }
+
+  clearHistory() {
+    this.incidentHistory = [];
+    if (!this.isActive) {
+      this.evidenceList = [];
+      this.evidenceIncidentId = null;
+    }
+    this.notify();
+  }
+
+  // ---- stop ----
   stopIncident() {
     if (!this.isActive) return;
 
+    // Bumping sessionId makes every in-flight photo/audio/location call discard
+    // its result instead of leaking into the next incident.
     this.isActive = false;
-    this.isPhotoBusy = false;
-    this.isAudioBusy = false;
+    this.sessionId += 1;
+    this._clearTimers();
 
-    if (this.photoTimerId) clearInterval(this.photoTimerId);
-    if (this.audioTimerId) clearInterval(this.audioTimerId);
-    if (this.telemetryTimerId) clearInterval(this.telemetryTimerId);
-    this.photoTimerId = null;
-    this.audioTimerId = null;
-    this.telemetryTimerId = null;
+    try { this.audioCanceler?.(); } catch {}
 
     if (this.incidentUnsub) {
       this.incidentUnsub();
@@ -476,7 +535,7 @@ class EvidenceEngineService {
         duration: `00:${m}:${s}`,
         evidenceCount: this.evidenceList.length,
         evidences: [...this.evidenceList],
-        thumb: this.evidenceList.find(e => e.type === 'photo')?.imageUri || null,
+        thumb: this.evidenceList.find((e) => e.type === 'photo')?.imageUri || null,
       };
 
       this.incidentHistory.unshift(completedRecord);

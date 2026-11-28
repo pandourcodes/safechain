@@ -1,8 +1,6 @@
 // src/screens/CalculatorScreen.js
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Vibration } from 'react-native';
-import { CameraView, useCameraPermissions } from 'expo-camera';
-import { useAudioRecorder, RecordingPresets, requestRecordingPermissionsAsync } from 'expo-audio';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useIsFocused } from '@react-navigation/native';
 import { COLORS } from '../constants';
@@ -14,15 +12,11 @@ export default function CalculatorScreen({ navigation }) {
   const isFocused = useIsFocused();
   const [display, setDisplay] = useState('0');
   const [buffer, setBuffer] = useState('');
-  const [permission, requestPermission] = useCameraPermissions();
-  const cameraRef = useRef(null);
 
   // Dynamic PINs (Defaults: 9110 and 1337)
   const [sosPin, setSosPin] = useState('9110');
   const [unlockPin, setUnlockPin] = useState('1337');
   const [acknowledged, setAcknowledged] = useState(false);
-
-  const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
 
   // Reload stored PINs whenever screen comes into focus
   useEffect(() => {
@@ -51,50 +45,6 @@ export default function CalculatorScreen({ navigation }) {
     });
     return unsubscribe;
   }, []);
-
-  useEffect(() => {
-    async function initPerms() {
-      if (!permission || !permission.granted) {
-        await requestPermission();
-      }
-      try {
-        await requestRecordingPermissionsAsync();
-      } catch (e) {
-        console.warn('Microphone permission error:', e);
-      }
-    }
-    initPerms();
-  }, [permission]);
-
-  useEffect(() => {
-    if (cameraRef.current) {
-      evidenceEngine.bindCamera(cameraRef.current);
-    }
-  }, [cameraRef.current]);
-
-  useEffect(() => {
-    if (audioRecorder) {
-      evidenceEngine.bindAudioExecutor(async (durationMs = 4000) => {
-        try {
-          if (audioRecorder.isRecording) {
-            await audioRecorder.stop();
-          }
-          await audioRecorder.prepareToRecordAsync();
-          audioRecorder.record();
-
-          await new Promise(res => setTimeout(res, durationMs));
-
-          if (audioRecorder.isRecording) {
-            await audioRecorder.stop();
-          }
-          return audioRecorder.uri;
-        } catch (err) {
-          console.warn('Audio capture warning:', err);
-          return null;
-        }
-      });
-    }
-  }, [audioRecorder]);
 
   const handlePress = async (val) => {
     if (val === 'C') {
@@ -146,22 +96,7 @@ export default function CalculatorScreen({ navigation }) {
 
   return (
     <View style={styles.container}>
-      {/* Front-facing discreet camera */}
-      {permission?.granted && (
-        <View pointerEvents="none" style={styles.hiddenCameraContainer}>
-          <CameraView
-            ref={cameraRef}
-            style={styles.hiddenCamera}
-            facing="front"
-            autofocus="on"
-            mute={true}
-            enableTorch={false}
-          />
-        </View>
-      )}
-
       <View style={styles.displayArea}>
-        <Text style={styles.secretHint}>Disguised System Operational</Text>
         <Text style={styles.displayText} numberOfLines={1}>{display}</Text>
       </View>
 
@@ -193,17 +128,6 @@ export default function CalculatorScreen({ navigation }) {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#F8FAFC', justifyContent: 'flex-end', paddingBottom: 30 },
-  hiddenCameraContainer: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    width: 80,
-    height: 80,
-    opacity: 0.01,
-    overflow: 'hidden',
-    zIndex: -999,
-  },
-  hiddenCamera: { width: 80, height: 80 },
   displayArea: { paddingHorizontal: 24, paddingBottom: 20, alignItems: 'flex-end' },
   secretHint: { fontSize: 11, color: '#CBD5E1', marginBottom: 8 },
   displayText: { fontSize: 60, fontWeight: '300', color: COLORS.textDark },

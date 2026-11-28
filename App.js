@@ -1,6 +1,6 @@
 // App.js
 import React from 'react';
-import { Text } from 'react-native';
+import { Text, View } from 'react-native';
 import { NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
@@ -13,7 +13,7 @@ import HistoryScreen from './src/screens/HistoryScreen';
 import EvidenceDetailScreen from './src/screens/EvidenceDetailScreen';
 import SettingsScreen from './src/screens/SettingsScreen';
 import { ThemeProvider, useTheme } from './src/context/ThemeContext';
-import SafeRouteModal from './src/components/SafeRouteModal';
+import HiddenCapture from './src/components/HiddenCapture';
 
 const Stack = createNativeStackNavigator();
 const Tab = createBottomTabNavigator();
@@ -62,6 +62,7 @@ function MainTabs() {
 export default function App() {
   return (
     <ThemeProvider>
+      <View style={{ flex: 1 }}>
       <NavigationContainer>
         <Stack.Navigator screenOptions={{ headerShown: false }} initialRouteName="Calculator">
           <Stack.Screen name="Calculator" component={CalculatorScreen} />
@@ -72,6 +73,8 @@ export default function App() {
           <Stack.Screen name="Settings" component={SettingsScreen} />
         </Stack.Navigator>
       </NavigationContainer>
+      <HiddenCapture />
+      </View>
     </ThemeProvider>
   );
 }
